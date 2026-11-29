@@ -1,6 +1,7 @@
 """FoundryAnalyst with a scripted model: what the model is told, what the tool returns to it."""
 
 import json
+import re
 
 import pytest
 from agent_framework import Content, Message
@@ -11,6 +12,7 @@ from margin_copilot_shared.security.tokens import Caller
 from data_agent.adapters.outbound.analyst import AnalystFailed, FakeAnalyst, FoundryAnalyst
 from data_agent.adapters.outbound.instructions import instructions
 from data_agent.application.run_sql import SqlTool
+from data_agent.domain.sql_guard import check_select
 from tests.fakes import FakeRunner, ScriptedChatClient
 
 USER = RequestContext(Caller("north-mgr", "tid", "orchestrator", frozenset()), token="t")
@@ -141,6 +143,12 @@ async def test_the_fake_analyst_answers_as_the_caller():
     assert reply == AgentReply(answer="fake data-agent answers as user north-mgr")
 
 
+def test_the_ramadan_average_in_the_instructions_passes_the_sql_guard():
+    text = " ".join(instructions(["N"]).split())
+    formula = re.search(r"Each average is (.+?) over the product", text).group(1)
+    check_select(f"SELECT {formula} FROM dbo.fact_sales")
+
+
 def test_the_instructions_carry_the_live_suite_lessons():
     text = " ".join(instructions(["N"]).split())
     for rule in (
@@ -163,7 +171,7 @@ def test_the_instructions_carry_the_live_suite_lessons():
         "the latest competitor_prices week",
         "Ramadan 2026 ran from 18 Feb to 19 Mar 2026",
         "as a ratio",
-        "SUM(units) / COUNT(*) over the product's fact_sales rows",
+        "SUM(units) * 1.0 / COUNT(*) over the product's fact_sales rows",
         "never a count of calendar days",
         "whole-number columns as stored",
         "say it had no supplier funding",
