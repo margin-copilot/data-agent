@@ -13,7 +13,7 @@ from margin_copilot_shared.security.context import current_request
 from margin_copilot_shared.security.obo import OboClient
 from margin_copilot_shared.telemetry import span
 
-from data_agent.application.run_sql import NoDatabaseAccess, QueryError, QueryFailed
+from data_agent.application.run_sql import NoDatabaseAccess, QueryError, QueryFailed, ReadFailed
 
 SQL_SCOPES = ["https://database.windows.net/.default"]
 ACCESS_TOKEN = 1256  # SQL_COPT_SS_ACCESS_TOKEN
@@ -106,7 +106,7 @@ class AzureSqlRunner:
             if reason := compile_error(str(error)):
                 raise QueryError(reason) from None
             log.warning("query failed: %s", type(error).__name__)  # the text can carry row data
-            raise QueryFailed from None
+            raise ReadFailed from None
         finally:
             connection.close()
 

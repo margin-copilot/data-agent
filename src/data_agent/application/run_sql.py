@@ -94,6 +94,11 @@ class NoDatabaseAccess(QueryFailed):
     """The database refused the signed-in user's login: their account isn't one it knows."""
 
 
+class ReadFailed(QueryFailed):
+    """Raised while running the query or reading its rows; never a compile error or a connection
+    failure. Error vs no error is the inference signal security-signals counts."""
+
+
 class QueryError(QueryFailed):
     """Raised before any row is read (syntax, unknown names): its text names only what the query
     itself wrote, so the model may see it and fix the query."""

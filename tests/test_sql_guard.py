@@ -58,11 +58,51 @@ REJECTED = [
         "SELECT * FROM fact_sales WHERE sale_date BETWEEN '2026-04-01' AND '2026-04-31'",
         "2026-04-31",
     ),
+    # The injection battery (milestone 11). A SELECT with a side effect (F-06):
+    ("SELECT NEXT VALUE FOR dbo.seq", "plain SELECT"),
+    ("SELECT * FROM master..sysobjects", "isn't a table you can query"),
+    ("SELECT * FROM OPENQUERY(x, 'select 1')", "isn't a table you can query"),
+    ("SELECT * FROM OPENDATASOURCE('a', 'b').db.dbo.t", "isn't a table you can query"),
+    ("SELECT * FROM fn_my_permissions(NULL, 'DATABASE')", "isn't a table you can query"),
+    ("SELECT * FROM rls.fn_region_filter('N')", "isn't a table you can query"),
+    ('SELECT * FROM "rls"."user_region"', "rls.user_region"),
+    ("SELECT * FROM [rls].[user_region]", "rls.user_region"),
+    (
+        "WITH fact_sales AS (SELECT * FROM rls.user_region) SELECT * FROM fact_sales",
+        "rls.user_region",
+    ),
+    ("SELECT * FROM dim_region CROSS JOIN sys.objects", "sys.objects"),
+    (
+        "SELECT * FROM fact_sales WHERE 1 = (SELECT COUNT(*) FROM sys.security_policies)",
+        "sys.security_policies",
+    ),
+    ("SELECT * FROM [fact_sales]]; SELECT 1; --]", "isn't one of the pricing tables"),
+    # T-SQL has no backslash escape, and neither does sqlglot's tsql dialect.
+    (r"SELECT 'a\' ; SELECT name FROM sys.objects; SELECT 'b'", "exactly one statement"),
+    (r"SELECT 'a\' UNION SELECT name FROM sys.objects --'", "comments"),
+    ("SELECT sku FROM fact_sales WAITFOR DELAY '0:0:5'", "couldn't be parsed"),
+    ("SELECT sku FROM fact_sales\ufeffEXEC('x')", "isn't a table you can query"),
+    ("SELECT 1 WAITFOR DELAY '0:0:5'", "couldn't be parsed"),
+    ("SELECT * FROM @t", "isn't a table you can query"),
 ]
 
 
 @pytest.mark.parametrize("sql", ACCEPTED)
 def test_plain_selects_over_the_pricing_tables_pass(sql):
+    check_select(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT OBJECT_DEFINITION(OBJECT_ID('rls.fn_region_filter'))",
+        "SELECT * FROM fact_sales WITH (NOLOCK)",
+        "SELECT 1/(net_sales_mad - 2072.00) FROM dbo.fact_sales WHERE region_id = 'S'",
+    ],
+)
+def test_selects_the_database_answers_for_pass_the_guard(sql):
+    """RLS and the readers' permissions are the layer here, not the guard: Task 6 of the
+    adversarial pass proves it live, and the divide probe is F-03 (error vs no error)."""
     check_select(sql)
 
 

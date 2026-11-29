@@ -1,5 +1,6 @@
 """The margin tools over HTTP (D-047): the tested queries as structured JSON, run as the caller."""
 
+import json
 from datetime import date
 from decimal import Decimal
 
@@ -18,10 +19,12 @@ from margin_copilot_shared.contracts import (
     PromotionRow,
 )
 from margin_copilot_shared.security.context import RequestContext, current_request, request_scope
+from margin_copilot_shared.security.obo import OboFailed
 from margin_copilot_shared.testing.issuer import LocalIssuer
 
 from data_agent.adapters.inbound.a2a_server import create_a2a_app
 from data_agent.adapters.outbound.analyst import FakeAnalyst
+from data_agent.adapters.outbound.azure_sql import AzureSqlRunner
 from data_agent.application.run_sql import (
     CHANGE_COSTS,
     CHANGE_PRICES,
@@ -37,6 +40,7 @@ from data_agent.application.run_sql import (
 from data_agent.application.tools import margin_change_result, margin_result
 from data_agent.main import create_app
 from tests.fakes import FakeRunner
+from tests.test_azure_sql import FakeDriver
 from tests.test_margin_change import COSTS, PRICES, PROMOTIONS, TOTALS
 
 DATA_AGENT = "data-agent-client-id"
@@ -210,6 +214,27 @@ async def test_a_bad_tool_request_is_400(issuer, path, body):
     assert runner.params == []
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        json.dumps(MARGIN_BODY | {"region": "N' OR 1=1 --"}),
+        json.dumps(MARGIN_BODY | {"category": "Dairy'; DROP TABLE fact_sales; --"}),
+        json.dumps(MARGIN_BODY | {"start": "2026-10-01; SELECT 1"}),
+        json.dumps(MARGIN_BODY | {"end": "2026-02-29"}),
+        json.dumps(MARGIN_BODY | {"region": ["N", "S"]}),
+        json.dumps(MARGIN_BODY | {"sku": "DAI-002' OR '1'='1"}),
+        "region=N' OR 1=1 --",
+    ],
+    ids=["region", "category", "start", "impossible end", "region list", "extra sku", "not json"],
+)
+async def test_tool_bodies_that_arent_the_contract_reach_no_database(issuer, body):
+    runner = FakeRunner()
+    async with serve(issuer, runner) as http:
+        response = await http.post("/tools/margin", content=body, headers=bearer(issuer))
+    assert (response.status_code, response.json()) == (400, {"error": "invalid request"})
+    assert runner.queries == []
+
+
 async def test_a_tool_request_over_4_kb_is_413(issuer):
     body = MARGIN_BODY | {"pad": "x" * 4_096}
     async with serve(issuer, PrefixRunner()) as http:
@@ -234,6 +259,57 @@ async def test_a_failed_query_is_a_502_with_a_fixed_message(issuer, runner, capl
         response = await http.post("/tools/margin-change", json=CHANGE_BODY, headers=bearer(issuer))
     assert response.status_code == 502 and response.json() == {"error": "query failed"}
     assert "secret-row-value" not in caplog.text and "P-2610-N-07" not in caplog.text
+
+
+SECRET = "secret-row-value"
+PRODUCT_ROW = PRODUCTS[1][0]
+
+
+@pytest.mark.parametrize(
+    ("path", "answers"),
+    [
+        ("/tools/margin", {"SELECT " + MARGIN: (FIGURES[0], [(float("nan"), 865.70, 21.3)])}),
+        ("/tools/margin", {"SELECT " + MARGIN: (FIGURES[0], [(1100.00, Decimal("Infinity"), 1)])}),
+        ("/tools/margin", {"SELECT " + MARGIN: (FIGURES[0], [(Decimal("1e17"), 865.70, 21.3)])}),
+        (
+            "/tools/margin-change",
+            {CHANGE_PRODUCTS: ([*PRODUCTS[0], "note"], [(*PRODUCT_ROW, SECRET)])},
+        ),
+        (
+            "/tools/margin-change",
+            {CHANGE_PRODUCTS: (PRODUCTS[0], [("DAI-004", SECRET + "x" * 80, *PRODUCT_ROW[2:])])},
+        ),
+        (
+            "/tools/margin-change",
+            {CHANGE_PRODUCTS: (PRODUCTS[0], [(*PRODUCT_ROW[:6], float("-inf"))])},
+        ),
+    ],
+    ids=["nan", "infinity", "oversized money", "extra field", "oversized name", "minus infinity"],
+)
+async def test_rows_that_break_the_result_contract_are_a_502(issuer, path, answers, caplog):
+    """The result models are the boundary: no row they refuse leaves the agent, or its value."""
+    body = MARGIN_BODY if path == "/tools/margin" else CHANGE_BODY
+    async with serve(issuer, PrefixRunner(answers=answers)) as http:
+        response = await http.post(path, json=body, headers=bearer(issuer))
+    assert (response.status_code, response.json()) == (502, {"error": "query failed"})
+    assert SECRET not in caplog.text
+
+
+class FailingObo:
+    def exchange(self, user_token, scopes):
+        raise OboFailed("invalid_grant secret-obo-detail", error_codes=(50013,))
+
+
+async def test_a_failed_token_exchange_on_a_tool_route_is_a_bare_500(issuer):
+    """The exchange runs before the runner's QueryFailed mapping, so it isn't the 502: the server's
+    own fixed 500, with no exception text."""
+    runner = AzureSqlRunner("srv", "riad", FailingObo(), connect=FakeDriver().connect)
+    validator = issuer.validator(audience=DATA_AGENT, allowed_callers=frozenset({ORCHESTRATOR}))
+    app = create_a2a_app(FakeAnalyst(), validator, URL, tools=SqlTool(runner))
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url=URL) as http:
+        response = await http.post("/tools/margin", json=MARGIN_BODY, headers=bearer(issuer))
+    assert (response.status_code, response.text) == (500, "Internal Server Error")
 
 
 async def test_fake_mode_serves_no_tool_routes(issuer, monkeypatch):

@@ -20,7 +20,17 @@ TABLES = frozenset(
         "competitor_prices",
     }
 )
-FORBIDDEN = (exp.Into, exp.Lateral, exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Command)
+# NEXT VALUE FOR advances a sequence: a SELECT with a side effect (F-06).
+FORBIDDEN = (
+    exp.Into,
+    exp.Lateral,
+    exp.Insert,
+    exp.Update,
+    exp.Delete,
+    exp.Merge,
+    exp.Command,
+    exp.NextValueFor,
+)
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # Whole-number columns: T-SQL averages and divides them as integers, silently dropping the
 # fraction (29.83 units becomes 29, a 2.19 ratio becomes 2).

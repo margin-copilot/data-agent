@@ -7,6 +7,7 @@ import types
 import pytest
 from margin_copilot_shared.security.context import RequestContext, request_scope
 from margin_copilot_shared.security.tokens import Caller
+from margin_copilot_shared.testing.telemetry import recorded_spans
 
 from data_agent.adapters.outbound.azure_sql import (
     ACCESS_TOKEN,
@@ -15,7 +16,7 @@ from data_agent.adapters.outbound.azure_sql import (
     AzureSqlRunner,
     default_connect,
 )
-from data_agent.application.run_sql import QueryError, QueryFailed
+from data_agent.application.run_sql import QueryError, QueryFailed, ReadFailed
 
 USER = RequestContext(Caller("north-mgr", "tid", "orchestrator", frozenset()), token="user-token")
 
@@ -186,6 +187,24 @@ async def test_errors_while_reading_rows_stay_silent(message):
     with request_scope(USER), pytest.raises(QueryFailed) as failed:
         await sql.query("SELECT 1/0 FROM fact_sales", 201)
     assert not isinstance(failed.value, QueryError) and str(failed.value) == ""
+
+
+async def test_an_error_while_reading_rows_is_read_failed():
+    """Error vs no error is one bit per query (F-03): marked, so security-signals can count it."""
+    driver = FakeDriver(query_error=Exception("Divide by zero error encountered. (8134)"))
+    sql, _ = runner(driver)
+    with recorded_spans() as spans, request_scope(USER), pytest.raises(ReadFailed):
+        await sql.query("SELECT 1/(net_sales_mad - 2072.00) FROM dbo.fact_sales", 201)
+    (queried,) = [s for s in spans if s.name == "data_agent.query"]
+    assert queried.attributes["margin.sql.failed"] == "ReadFailed"
+
+
+async def test_a_connect_failure_is_not_read_failed():
+    driver = FakeDriver(connect_errors=[RuntimeError("Client IP not allowed (40615)")])
+    sql, _ = runner(driver)
+    with request_scope(USER), pytest.raises(QueryFailed) as failed:
+        await sql.query("SELECT 1", 201)
+    assert not isinstance(failed.value, ReadFailed)
 
 
 async def test_parameters_are_bound_by_the_driver_not_spliced_into_the_sql():
