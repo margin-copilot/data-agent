@@ -5,11 +5,17 @@ from decimal import Decimal
 
 import httpx
 import pytest
+import sqlglot
 from margin_copilot_shared.contracts import (
+    CostChange,
     MarginChangeRequest,
     MarginChangeResult,
+    MarginFigures,
     MarginRequest,
     MarginResult,
+    PriceChange,
+    ProductChange,
+    PromotionRow,
 )
 from margin_copilot_shared.security.context import RequestContext, current_request, request_scope
 from margin_copilot_shared.testing.issuer import LocalIssuer
@@ -30,6 +36,7 @@ from data_agent.application.run_sql import (
 )
 from data_agent.application.tools import margin_change_result, margin_result
 from data_agent.main import create_app
+from tests.fakes import FakeRunner
 from tests.test_margin_change import COSTS, PRICES, PROMOTIONS, TOTALS
 
 DATA_AGENT = "data-agent-client-id"
@@ -238,3 +245,30 @@ async def test_fake_mode_serves_no_tool_routes(issuer, monkeypatch):
         assert (await http.post("/warm", headers=headers)).status_code == 204  # the token works
         response = await http.post("/tools/margin", json=MARGIN_BODY, headers=headers)
     assert response.status_code == 404
+
+
+def selected_columns(sql: str) -> list[str]:
+    return sqlglot.parse_one(sql.replace("?", "NULL"), read="tsql").named_selects
+
+
+@pytest.mark.parametrize(
+    ("sql", "fields"),
+    [
+        (CHANGE_TOTALS, ["period", *MarginFigures.model_fields]),
+        (CHANGE_PRODUCTS, list(ProductChange.model_fields)),
+        (CHANGE_COSTS, list(CostChange.model_fields)),
+        (CHANGE_PROMOTIONS, list(PromotionRow.model_fields)),
+        (CHANGE_PRICES, list(PriceChange.model_fields)),
+    ],
+    ids=["totals", "products", "costs", "promotions", "prices"],
+)
+def test_each_change_query_selects_exactly_its_contract_fields(sql, fields):
+    """The contracts forbid extra fields: a column added to a query would turn every fast why
+    into a 502 and a silent slow-path answer, which no fixture above would notice."""
+    assert selected_columns(sql) == fields
+
+
+async def test_the_fast_margin_query_selects_exactly_the_figures():
+    runner = FakeRunner()
+    await SqlTool(runner).margin_rows(OCTOBER.start, OCTOBER.end, "N", "Dairy", None)
+    assert selected_columns(runner.queries[0][0]) == list(MarginFigures.model_fields)
