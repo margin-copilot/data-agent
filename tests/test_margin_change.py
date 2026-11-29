@@ -33,13 +33,14 @@ COSTS = (
     [
         "sku",
         "product_name",
+        "tier",
         "supplier_id",
         "effective_from",
         "previous_cost_mad",
         "unit_cost_mad",
         "change_pct",
     ],
-    [("DAI-002", "UHT milk 1 L", "SUP-014", "2026-10-01", 5.30, 5.62, 6.0)],
+    [("DAI-002", "UHT milk 1 L", "B", "SUP-014", "2026-10-01", 5.30, 5.62, 6.0)],
 )
 PROMOTIONS = (
     [

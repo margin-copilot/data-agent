@@ -1,0 +1,240 @@
+"""The margin tools over HTTP (D-047): the tested queries as structured JSON, run as the caller."""
+
+from datetime import date
+from decimal import Decimal
+
+import httpx
+import pytest
+from margin_copilot_shared.contracts import (
+    MarginChangeRequest,
+    MarginChangeResult,
+    MarginRequest,
+    MarginResult,
+)
+from margin_copilot_shared.security.context import RequestContext, current_request, request_scope
+from margin_copilot_shared.testing.issuer import LocalIssuer
+
+from data_agent.adapters.inbound.a2a_server import create_a2a_app
+from data_agent.adapters.outbound.analyst import FakeAnalyst
+from data_agent.application.run_sql import (
+    CHANGE_COSTS,
+    CHANGE_PRICES,
+    CHANGE_PRODUCTS,
+    CHANGE_PROMOTIONS,
+    CHANGE_TOTALS,
+    MARGIN,
+    VISIBLE_REGIONS,
+    NoDatabaseAccess,
+    QueryError,
+    SqlTool,
+)
+from data_agent.application.tools import margin_change_result, margin_result
+from data_agent.main import create_app
+from tests.test_margin_change import COSTS, PRICES, PROMOTIONS, TOTALS
+
+DATA_AGENT = "data-agent-client-id"
+ORCHESTRATOR = "orchestrator-client-id"
+URL = "http://data-agent/"
+OCTOBER = MarginRequest(
+    start=date(2026, 10, 1), end=date(2026, 10, 31), region="N", category="Dairy"
+)
+CHANGE = MarginChangeRequest(
+    before_start=date(2026, 9, 1),
+    before_end=date(2026, 9, 30),
+    after_start=date(2026, 10, 1),
+    after_end=date(2026, 10, 31),
+    region="N",
+    category="Dairy",
+)
+FIGURES = (["net_sales_mad", "cogs_mad", "margin_pct"], [(1100.00, 865.70, 21.3)])
+PRODUCTS = (
+    [
+        "sku",
+        "product_name",
+        "net_sales_before_mad",
+        "margin_before_pct",
+        "net_sales_after_mad",
+        "margin_after_pct",
+        "margin_change_pp",
+    ],
+    [("DAI-004", "Lben 1 L", 400.00, 27.5, 380.00, 2.9, -24.6)],
+)
+
+
+class PrefixRunner:
+    """Answers each query by the tested SQL it starts with; records params and the caller."""
+
+    def __init__(self, regions=("N",), answers=None, error=None):
+        self.answers = {
+            VISIBLE_REGIONS: (["region_id"], [(region,) for region in regions]),
+            "SELECT " + MARGIN: FIGURES,
+            CHANGE_TOTALS: TOTALS,
+            CHANGE_PRODUCTS: PRODUCTS,
+            CHANGE_COSTS: COSTS,
+            CHANGE_PROMOTIONS: PROMOTIONS,
+            CHANGE_PRICES: PRICES,
+        } | (answers or {})
+        self.error, self.params, self.oids = error, [], []
+
+    async def query(self, sql, max_rows, params=()):
+        self.params.append(params)
+        self.oids.append(current_request().caller.oid)
+        if self.error and sql != VISIBLE_REGIONS:
+            raise self.error
+        return next(answer for prefix, answer in self.answers.items() if sql.startswith(prefix))
+
+
+def as_caller(issuer, oid="north-mgr"):
+    """Unit calls run outside a request: give them one so the runner can record the caller."""
+    token = issuer.issue(audience=DATA_AGENT, azp=ORCHESTRATOR, oid=oid)
+    validator = issuer.validator(audience=DATA_AGENT, allowed_callers=frozenset({ORCHESTRATOR}))
+    return request_scope(RequestContext(caller=validator.validate(token), token=token))
+
+
+@pytest.fixture
+def issuer():
+    return LocalIssuer()
+
+
+async def test_margin_figures_come_from_the_tested_query_as_numbers(issuer):
+    runner = PrefixRunner()
+    with as_caller(issuer):
+        result = await margin_result(SqlTool(runner), OCTOBER)
+    assert result.refusal is None
+    assert result.figures.margin_pct == Decimal("21.3")
+    assert result.figures.net_sales_mad == Decimal("1100.00")
+    assert runner.params == [(), (date(2026, 10, 1), date(2026, 10, 31), "N", "Dairy")]
+
+
+async def test_a_region_the_user_cant_see_is_no_access_without_figures(issuer):
+    with as_caller(issuer):
+        result = await margin_result(SqlTool(PrefixRunner(regions=("S",))), OCTOBER)
+    assert result == MarginResult(refusal="no_access")
+
+
+async def test_no_sales_is_no_data(issuer):
+    empty = {"SELECT " + MARGIN: (FIGURES[0], [(None, None, None)])}
+    with as_caller(issuer):
+        result = await margin_result(SqlTool(PrefixRunner(answers=empty)), OCTOBER)
+    assert result == MarginResult(refusal="no_data")
+
+
+async def test_margin_change_sections_come_back_structured(issuer):
+    with as_caller(issuer):
+        result = await margin_change_result(SqlTool(PrefixRunner()), CHANGE)
+    assert result.refusal is None
+    assert result.before.margin_pct == Decimal("24.1")
+    assert result.after.margin_pct == Decimal("21.3")
+    assert result.products[0].margin_change_pp == Decimal("-24.6")
+    assert result.cost_changes[0].tier == "B"
+    assert result.cost_changes[0].effective_from == date(2026, 10, 1)
+    assert result.promotions[0].supplier_funded_pct == 0
+    assert result.price_changes == []
+
+
+async def test_margin_change_for_a_hidden_region_is_no_access(issuer):
+    with as_caller(issuer):
+        result = await margin_change_result(SqlTool(PrefixRunner(regions=())), CHANGE)
+    assert result == MarginChangeResult(refusal="no_access")
+    assert result.products == result.cost_changes == result.promotions == []
+
+
+async def test_a_month_without_sales_is_no_data(issuer):
+    """The contract needs both months; the fast lane then falls back for a why question."""
+    one_month = {CHANGE_TOTALS: (TOTALS[0], [("before", None, None, None), TOTALS[1][1]])}
+    with as_caller(issuer):
+        result = await margin_change_result(SqlTool(PrefixRunner(answers=one_month)), CHANGE)
+    assert result == MarginChangeResult(refusal="no_data")
+
+
+def serve(issuer, runner):
+    validator = issuer.validator(audience=DATA_AGENT, allowed_callers=frozenset({ORCHESTRATOR}))
+    app = create_a2a_app(FakeAnalyst(), validator, URL, tools=SqlTool(runner))
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=URL)
+
+
+def bearer(issuer, oid="north-mgr", audience=DATA_AGENT, azp=ORCHESTRATOR):
+    return {"Authorization": f"Bearer {issuer.issue(audience=audience, azp=azp, oid=oid)}"}
+
+
+MARGIN_BODY = OCTOBER.model_dump(mode="json")
+CHANGE_BODY = CHANGE.model_dump(mode="json")
+
+
+async def test_the_tools_run_as_the_caller(issuer):
+    runner = PrefixRunner()
+    async with serve(issuer, runner) as http:
+        margin = await http.post("/tools/margin", json=MARGIN_BODY, headers=bearer(issuer))
+        change = await http.post(
+            "/tools/margin-change", json=CHANGE_BODY, headers=bearer(issuer, oid="other")
+        )
+    assert margin.status_code == change.status_code == 200
+    assert MarginResult.model_validate_json(margin.content).figures.margin_pct == Decimal("21.3")
+    assert MarginChangeResult.model_validate_json(change.content).cost_changes[0].tier == "B"
+    assert runner.oids == ["north-mgr"] * 2 + ["other"] * 6
+
+
+@pytest.mark.parametrize("path", ["/tools/margin", "/tools/margin-change"])
+async def test_the_tool_routes_need_the_orchestrators_token(issuer, path):
+    async with serve(issuer, PrefixRunner()) as http:
+        assert (await http.post(path, json=MARGIN_BODY)).status_code == 401
+        cli = bearer(issuer, azp="cli-client-id")
+        assert (await http.post(path, json=MARGIN_BODY, headers=cli)).status_code == 403
+        other = bearer(issuer, audience=ORCHESTRATOR)
+        assert (await http.post(path, json=MARGIN_BODY, headers=other)).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/tools/margin", MARGIN_BODY | {"sku": "DAI-002"}),
+        ("/tools/margin", MARGIN_BODY | {"end": "2026-09-30"}),
+        ("/tools/margin", MARGIN_BODY | {"region": "X"}),
+        ("/tools/margin-change", CHANGE_BODY | {"store": "N01"}),
+        ("/tools/margin-change", CHANGE_BODY | {"after_end": "2026-09-30"}),
+        ("/tools/margin-change", CHANGE_BODY | {"region": "X"}),
+    ],
+)
+async def test_a_bad_tool_request_is_400(issuer, path, body):
+    runner = PrefixRunner()
+    async with serve(issuer, runner) as http:
+        response = await http.post(path, json=body, headers=bearer(issuer))
+    assert response.status_code == 400 and response.json() == {"error": "invalid request"}
+    assert runner.params == []
+
+
+async def test_a_tool_request_over_4_kb_is_413(issuer):
+    body = MARGIN_BODY | {"pad": "x" * 4_096}
+    async with serve(issuer, PrefixRunner()) as http:
+        response = await http.post("/tools/margin", json=body, headers=bearer(issuer))
+    assert response.status_code == 413 and response.json() == {"error": "request too large"}
+
+
+TOO_MANY = {CHANGE_PROMOTIONS: (PROMOTIONS[0], PROMOTIONS[1] * 51)}  # over the contract's 50
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        PrefixRunner(error=QueryError("Invalid column name 'secret-row-value'.")),
+        PrefixRunner(error=NoDatabaseAccess()),
+        PrefixRunner(answers=TOO_MANY),
+    ],
+    ids=["query error", "no database access", "rows over the contract"],
+)
+async def test_a_failed_query_is_a_502_with_a_fixed_message(issuer, runner, caplog):
+    async with serve(issuer, runner) as http:
+        response = await http.post("/tools/margin-change", json=CHANGE_BODY, headers=bearer(issuer))
+    assert response.status_code == 502 and response.json() == {"error": "query failed"}
+    assert "secret-row-value" not in caplog.text and "P-2610-N-07" not in caplog.text
+
+
+async def test_fake_mode_serves_no_tool_routes(issuer, monkeypatch):
+    monkeypatch.setenv("ADAPTERS", "fake")
+    monkeypatch.setattr("data_agent.main.LocalIssuer", lambda: issuer)
+    headers = bearer(issuer, audience="data-agent", azp="orchestrator")
+    app = create_app()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=URL) as http:
+        assert (await http.post("/warm", headers=headers)).status_code == 204  # the token works
+        response = await http.post("/tools/margin", json=MARGIN_BODY, headers=headers)
+    assert response.status_code == 404

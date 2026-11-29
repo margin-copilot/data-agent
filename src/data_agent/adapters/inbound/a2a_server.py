@@ -20,7 +20,9 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
+from data_agent.adapters.inbound.tool_routes import tool_routes
 from data_agent.application.analyst import Analyst
+from data_agent.application.run_sql import SqlTool
 
 log = logging.getLogger(__name__)
 
@@ -74,8 +76,10 @@ def create_a2a_app(
     validator: TokenValidator,
     public_url: str,
     warm: Callable[[], Awaitable[object]] | None = None,
+    tools: SqlTool | None = None,
 ) -> Starlette:
-    """`warm` (POST /warm, D-044): a cheap query as the caller that resumes a paused database."""
+    """`warm` (POST /warm, D-044): a cheap query as the caller that resumes a paused database.
+    `tools` (D-047): the margin tools over HTTP, behind the same token check."""
 
     async def warm_up(request: Request) -> Response:
         if warm is not None:
@@ -95,6 +99,7 @@ def create_a2a_app(
         routes=[
             *create_agent_card_routes(card),
             Route("/warm", warm_up, methods=["POST"]),
+            *(tool_routes(tools) if tools else []),
             *create_jsonrpc_routes(handler, "/"),
         ],
         middleware=[

@@ -62,7 +62,7 @@ CHANGE_PRODUCTS = (
     "FROM r JOIN dbo.dim_product AS p ON p.sku = r.sku ORDER BY r.after_pct - r.before_pct, r.sku"
 )
 CHANGE_COSTS = (
-    "SELECT c.sku, p.product_name, c.supplier_id, c.effective_from, c.previous_cost_mad, "
+    "SELECT c.sku, p.product_name, p.tier, c.supplier_id, c.effective_from, c.previous_cost_mad, "
     "c.unit_cost_mad, CAST((c.unit_cost_mad - c.previous_cost_mad) * 100 "
     "/ NULLIF(c.previous_cost_mad, 0) AS decimal(6, 1)) AS change_pct FROM (SELECT sku, region_id, "
     "supplier_id, effective_from, unit_cost_mad, LAG(unit_cost_mad) OVER (PARTITION BY sku, "
@@ -151,19 +151,25 @@ class SqlTool:
         ]
         if problems:
             return f"rejected: {'; '.join(problems)}"
+        try:
+            columns, rows = await self.margin_rows(first, last, region, category, sku)
+        except QueryFailed:
+            return "query failed"
+        if all(row[-3] is None for row in rows):  # net_sales_mad
+            return "no sales rows for that period and filter"
+        return as_csv(columns, rows)
+
+    async def margin_rows(
+        self, first: date, last: date, region: str | None, category: str | None, sku: str | None
+    ) -> tuple[list[str], list[tuple]]:
+        """The tested margin query on checked arguments. Raises QueryFailed."""
         sql, params = "SELECT " + ("" if region else BY_REGION) + MARGIN, [first, last]
         for column, value in (("f.region_id", region), ("p.category", category), ("f.sku", sku)):
             if value:
                 sql += f" AND {column} = ?"
                 params.append(value)
         sql += "" if region else GROUPED
-        try:
-            columns, rows = await self._runner.query(sql, 5, tuple(params))
-        except QueryFailed:
-            return "query failed"
-        if all(row[-3] is None for row in rows):  # net_sales_mad
-            return "no sales rows for that period and filter"
-        return as_csv(columns, rows)
+        return await self._runner.query(sql, 5, tuple(params))
 
     async def margin_change(
         self,
@@ -193,6 +199,21 @@ class SqlTool:
         ]
         if problems:
             return f"rejected: {'; '.join(problems)}"
+        try:
+            sections = await self.margin_change_rows(bs, be, a_s, ae, region, category)
+        except QueryFailed:
+            return "query failed"
+        if all(row[1] is None for row in sections["category"][1]):  # the category's net_sales_mad
+            return "no sales rows for that period and filter"
+        return "\n\n".join(
+            f"{title}\n{as_csv(columns, rows).rstrip() if rows else 'none'}"
+            for title, (columns, rows) in sections.items()
+        )
+
+    async def margin_change_rows(
+        self, bs: date, be: date, a_s: date, ae: date, region: str, category: str
+    ) -> dict[str, tuple[list[str], list[tuple]]]:
+        """The five tested sections on checked arguments, keyed by title. Raises QueryFailed."""
         queries = (
             ("category", CHANGE_TOTALS, (bs, be, region, category, a_s, ae, region, category)),
             ("products", CHANGE_PRODUCTS, (be, region, category, bs, be, a_s, ae)),
@@ -200,18 +221,10 @@ class SqlTool:
             ("promotions", CHANGE_PROMOTIONS, (region, category, ae, bs)),
             ("price changes", CHANGE_PRICES, (region, category, bs, ae)),
         )
-        try:  # each query on its own connection as the user, all at once
-            results = await asyncio.gather(
-                *(self._runner.query(sql, MAX_ROWS, params) for _, sql, params in queries)
-            )
-        except QueryFailed:
-            return "query failed"
-        if all(row[1] is None for row in results[0][1]):  # the category's net_sales_mad
-            return "no sales rows for that period and filter"
-        return "\n\n".join(
-            f"{title}\n{as_csv(columns, rows).rstrip() if rows else 'none'}"
-            for (title, _, _), (columns, rows) in zip(queries, results, strict=True)
+        results = await asyncio.gather(  # each query on its own connection as the user, at once
+            *(self._runner.query(sql, MAX_ROWS, params) for _, sql, params in queries)
         )
+        return {title: result for (title, _, _), result in zip(queries, results, strict=True)}
 
     async def visible_regions(self) -> list[str]:
         """Regions whose rows RLS lets this user see. A failure here fails the whole request."""

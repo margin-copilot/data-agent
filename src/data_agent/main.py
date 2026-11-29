@@ -44,7 +44,11 @@ def _app() -> Starlette:
         )
         validator = entra_validator(tenant_id, client_id, callers)
         return create_a2a_app(
-            FoundryAnalyst(model, sql), validator, env["PUBLIC_URL"], warm=sql.visible_regions
+            FoundryAnalyst(model, sql),
+            validator,
+            env["PUBLIC_URL"],
+            warm=sql.visible_regions,
+            tools=sql,
         )
     if adapters == "fake":
         # A fresh in-memory key per process: nobody outside this process can mint a token for it.
