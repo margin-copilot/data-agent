@@ -23,20 +23,34 @@ WAKING = ("40613", "is not currently available")
 WAKE_DELAYS = (5, 10, 20, 30)
 LOGIN_FAILED = "Login failed for user"  # 18456: the user's account isn't a database user
 LOGIN_TIMEOUT = 30
-# Whole messages SQL Server raises while compiling, before any row is read: they quote only what
-# the query wrote. Anything else (divide by zero, conversions) can carry or reveal row values, so
-# it stays "query failed"; matching whole messages keeps crafted row values from passing as one.
+# Whole messages SQL Server raises while compiling, before any row is read: they quote only names
+# and types the query wrote. Anything else (divide by zero, conversions) can carry or reveal row
+# values, so it stays "query failed"; matching whole messages keeps crafted row values from passing
+# as one. Texts from Learn's "Database engine events and errors".
 COMPILE_ERRORS = [
     re.compile(pattern)
     for pattern in (
-        r"Invalid column name '[^']*'\.",
-        r"Invalid object name '[^']*'\.",
-        r"Incorrect syntax near (the keyword )?'[^']*'\.",
-        r"Ambiguous column name '[^']*'\.",
-        r'The multi-part identifier "[^"]*" could not be bound\.',
+        r"Invalid column name '[^']*'\.",  # 207
+        r"Invalid object name '[^']*'\.",  # 208
+        r"Incorrect syntax near (the keyword )?'[^']*'\.",  # 102, 156
+        r"Ambiguous column name '[^']*'\.",  # 209
+        r'The multi-part identifier "[^"]*" could not be bound\.',  # 4104
         r"Column '[^']*' is invalid in the select list because it is not contained in either an "
-        r"aggregate function or the GROUP BY clause\.",
-        r"'[^']*' is not a recognized built-in function name\.",
+        r"aggregate function or the GROUP BY clause\.",  # 8120
+        r"'[^']*' is not a recognized built-in function name\.",  # 195
+        r"The ORDER BY clause is invalid in views, inline functions, derived tables, subqueries, "
+        r"and common table expressions, unless TOP, OFFSET or FOR XML is also specified\.",  # 1033
+        r"No column name was specified for column \d+ of '[^']*'\.",  # 8155
+        r"The column '[^']*' was specified multiple times for '[^']*'\.",  # 8156
+        r"Cannot perform an aggregate function on an expression containing an aggregate or a "
+        r"subquery\.",  # 130
+        r"An aggregate may not appear in the WHERE clause unless it is in a subquery contained in "
+        r"a HAVING clause or a select list, and the column being aggregated is an outer "
+        r"reference\.",  # 147
+        r"Windowed functions can only appear in the SELECT or ORDER BY clauses\.",  # 4108
+        r"Operand data type \w+ is invalid for [a-z ]+ operator\.",  # 8117
+        r"Operand type clash: \w+ is incompatible with \w+",  # 206 (no final period)
+        r"The data types \w+ and \w+ are incompatible in the [a-z ]+ operator\.",  # 402
     )
 ]
 QUERY_TIMEOUT = 30
@@ -96,6 +110,11 @@ class AzureSqlRunner:
         try:
             connection.timeout = QUERY_TIMEOUT  # before cursor(): the cursor copies it
             cursor = connection.cursor()
+        except Exception as error:  # the connection's failure, not a read: never ReadFailed
+            connection.close()
+            log.warning("cursor failed: %s", type(error).__name__)
+            raise QueryFailed from None
+        try:
             if params:
                 cursor.execute(sql, params)  # bound by the driver, never spliced into the text
             else:

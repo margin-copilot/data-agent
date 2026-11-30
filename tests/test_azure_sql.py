@@ -46,11 +46,18 @@ class FakeCursor:
 
 
 class FakeConnection:
-    def __init__(self, query_error=None):
-        self.query_error, self.executed, self.closed = query_error, [], False
+    def __init__(self, query_error=None, cursor_error=None):
+        self.query_error, self.cursor_error, self.executed, self.closed = (
+            query_error,
+            cursor_error,
+            [],
+            False,
+        )
         self.timeout, self.timeout_when_cursor_opened = 0, None
 
     def cursor(self):
+        if self.cursor_error:
+            raise self.cursor_error
         self.timeout_when_cursor_opened = self.timeout
         return FakeCursor(self, self.query_error)
 
@@ -59,15 +66,16 @@ class FakeConnection:
 
 
 class FakeDriver:
-    def __init__(self, connect_errors=(), query_error=None):
+    def __init__(self, connect_errors=(), query_error=None, cursor_error=None):
         self.connect_errors, self.query_error = list(connect_errors), query_error
+        self.cursor_error = cursor_error
         self.connects, self.connections = [], []
 
     def connect(self, dsn, attrs_before, timeout):
         self.connects.append((dsn, attrs_before, timeout))
         if self.connect_errors:
             raise self.connect_errors.pop(0)
-        self.connections.append(FakeConnection(self.query_error))
+        self.connections.append(FakeConnection(self.query_error, self.cursor_error))
         return self.connections[-1]
 
 
@@ -169,6 +177,39 @@ async def test_errors_before_any_row_is_read_go_back_to_the_model(message, reaso
 
 
 @pytest.mark.parametrize(
+    "reason",
+    [
+        # 1033
+        "The ORDER BY clause is invalid in views, inline functions, derived tables, subqueries, "
+        "and common table expressions, unless TOP, OFFSET or FOR XML is also specified.",
+        "No column name was specified for column 2 of 'm'.",  # 8155
+        "The column 'sku' was specified multiple times for 'm'.",  # 8156
+        # 130
+        "Cannot perform an aggregate function on an expression containing an aggregate or a "
+        "subquery.",
+        # 147
+        "An aggregate may not appear in the WHERE clause unless it is in a subquery contained in "
+        "a HAVING clause or a select list, and the column being aggregated is an outer reference.",
+        "Windowed functions can only appear in the SELECT or ORDER BY clauses.",  # 4108
+        "Operand data type varchar is invalid for sum operator.",  # 8117
+        "Operand type clash: date is incompatible with int",  # 206: no final period
+        "The data types varchar and date are incompatible in the add operator.",  # 402
+    ],
+    ids=["1033", "8155", "8156", "130", "147", "4108", "8117", "206", "402"],
+)
+async def test_compile_errors_the_model_makes_are_query_errors_not_read_failures(reason):
+    """They quote only names and types the query wrote, so the model may see them; counted as
+    read failures, ordinary model mistakes would trip the inference alert."""
+    driver = FakeDriver(
+        query_error=RuntimeError(f"Driver Error: x; DDBC Error: [Microsoft][SQL Server]{reason}")
+    )
+    sql, _ = runner(driver)
+    with request_scope(USER), pytest.raises(QueryError) as error:
+        await sql.query("SELECT 1 FROM fact_sales", 201)
+    assert str(error.value) == reason and not isinstance(error.value, ReadFailed)
+
+
+@pytest.mark.parametrize(
     "message",
     [
         "Driver Error: x; DDBC Error: [Microsoft][SQL Server]Divide by zero error encountered.",
@@ -179,14 +220,26 @@ async def test_errors_before_any_row_is_read_go_back_to_the_model(message, reaso
         "varchar value 'S|2072.00 could not be bound' to data type int.",
         "Driver Error: x; DDBC Error: [Microsoft][SQL Server]Conversion failed when converting the "
         "varchar value 'Invalid column name 'x'.' to data type int.",
+        "Driver Error: x; DDBC Error: [Microsoft][SQL Server]Conversion failed when converting the "
+        "varchar value 'Operand type clash: S is incompatible with N' to data type int.",
     ],
 )
 async def test_errors_while_reading_rows_stay_silent(message):
     driver = FakeDriver(query_error=RuntimeError(message))
     sql, _ = runner(driver)
-    with request_scope(USER), pytest.raises(QueryFailed) as failed:
+    with request_scope(USER), pytest.raises(ReadFailed) as failed:
         await sql.query("SELECT 1/0 FROM fact_sales", 201)
     assert not isinstance(failed.value, QueryError) and str(failed.value) == ""
+
+
+async def test_a_cursor_failure_is_not_read_failed():
+    """Opening a cursor reads nothing: a failure there is the connection's, not an inference."""
+    driver = FakeDriver(cursor_error=RuntimeError("Communication link failure"))
+    sql, _ = runner(driver)
+    with request_scope(USER), pytest.raises(QueryFailed) as failed:
+        await sql.query("SELECT 1", 201)
+    assert not isinstance(failed.value, ReadFailed) and str(failed.value) == ""
+    assert driver.connections[0].closed
 
 
 async def test_an_error_while_reading_rows_is_read_failed():

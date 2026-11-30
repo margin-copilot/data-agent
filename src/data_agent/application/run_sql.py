@@ -95,8 +95,10 @@ class NoDatabaseAccess(QueryFailed):
 
 
 class ReadFailed(QueryFailed):
-    """Raised while running the query or reading its rows; never a compile error or a connection
-    failure. Error vs no error is the inference signal security-signals counts."""
+    """Any error raised while executing the query or fetching its rows, except the compile errors
+    the runner lists (those are QueryError): runtime errors such as divide by zero or a failed
+    conversion, timeouts and mid-query disconnects included. Never a failed connection or cursor.
+    Error vs no error is the inference signal security-signals counts."""
 
 
 class QueryError(QueryFailed):
